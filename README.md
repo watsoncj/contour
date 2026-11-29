@@ -35,8 +35,8 @@ Download the zip from Releases and copy:
 - `Contour.vst3` to `~/Library/Audio/Plug-Ins/VST3/`
 - `Contour.component` to `~/Library/Audio/Plug-Ins/Components/`
 
-The build is ad-hoc signed, not notarized. If macOS blocks a downloaded copy, run
-`xattr -dr com.apple.quarantine` on the two bundles, then rescan plug-ins in Live.
+Releases from 0.1.1 on are Developer ID signed and notarized. Rescan plug-ins in Live
+after copying.
 
 ## Build
 
@@ -50,6 +50,8 @@ cmake --build build -j
 
 The build installs the plugins into `~/Library/Audio/Plug-Ins` (disable with
 `-DCONTOUR_INSTALL=OFF`). `ContourSnapshot <audio> <out.png>` renders the editor offscreen.
+
+`Scripts/release.sh` builds a signed, notarized release zip (see the header of the script).
 
 ## How it works
 
