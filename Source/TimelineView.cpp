@@ -16,6 +16,7 @@ namespace col
     const juce::Colour wave { 0xff7d8799 };
     const juce::Colour transient { 0xffffb454 };
     const juce::Colour note { 0xff35c9bd };
+    const juce::Colour edited { 0xffa594ff };
     const juce::Colour curve { 0xfff2fffd };
     const juce::Colour text { 0xffaab2c0 };
     const juce::Colour playhead { 0xffffffff };
@@ -34,6 +35,8 @@ juce::String noteName (int midi)
     const int pc = ((midi % 12) + 12) % 12;
     return juce::String (names[pc]) + juce::String ((midi - pc) / 12 - 2);
 }
+
+float shown (const contour::Note& n) { return n.pitch + n.shift; }
 
 juce::String formatSeconds (double s, double step)
 {
@@ -98,7 +101,7 @@ void TimelineView::centrePitchOnNotes (bool force)
 
     std::vector<float> pitches;
     for (auto& n : view.notes)
-        pitches.push_back (n.pitch);
+        pitches.push_back (shown (n));
 
     auto mid = pitches.begin() + (std::ptrdiff_t) (pitches.size() / 2);
     std::nth_element (pitches.begin(), mid, pitches.end());
@@ -155,8 +158,8 @@ void TimelineView::zoomToFit()
         float lo = 200.0f, hi = -200.0f;
         for (auto& n : view.notes)
         {
-            lo = juce::jmin (lo, n.pitch);
-            hi = juce::jmax (hi, n.pitch);
+            lo = juce::jmin (lo, shown (n));
+            hi = juce::jmax (hi, shown (n));
         }
 
         pxPerSemi = juce::jlimit (8.0f, 22.0f, (float) gridH() / (hi - lo + 6.0f));
@@ -169,15 +172,130 @@ void TimelineView::zoomToFit()
 }
 
 //==============================================================================
+int TimelineView::noteAt (juce::Point<float> p) const
+{
+    if (p.x < (float) gutterW || p.y < (float) gridY)
+        return -1;
+
+    const double frame = secForX (p.x) * engine.getSampleRate() / engine.getHop();
+    const float midi = midiForY (p.y);
+
+    for (int i = 0; i < (int) view.notes.size(); ++i)
+    {
+        const auto& n = view.notes[(size_t) i];
+        if (frame >= n.start && frame < n.end && std::abs (midi - shown (n)) < 0.6f)
+            return i;
+    }
+
+    return -1;
+}
+
+std::vector<contour::Note> TimelineView::editTargets() const
+{
+    if (selected.empty())
+        return view.notes;
+
+    std::vector<contour::Note> targets;
+    for (auto& n : view.notes)
+        if (selected.count (n.start) > 0)
+            targets.push_back (n);
+    return targets;
+}
+
+void TimelineView::correctPitch()
+{
+    engine.copyView (0, 0, view);
+    std::vector<contour::Engine::NoteShift> edits;
+    for (auto& n : editTargets())
+        edits.push_back ({ n.start, n.end, std::round (shown (n)) - n.pitch });
+
+    if (! edits.empty())
+    {
+        engine.pushUndo();
+        engine.setShifts (edits);
+    }
+}
+
+void TimelineView::resetPitch()
+{
+    engine.copyView (0, 0, view);
+    std::vector<contour::Engine::NoteShift> edits;
+    for (auto& n : editTargets())
+        edits.push_back ({ n.start, n.end, 0.0f });
+
+    if (! edits.empty())
+    {
+        engine.pushUndo();
+        engine.setShifts (edits);
+    }
+}
+
 void TimelineView::mouseDown (const juce::MouseEvent& e)
 {
     dragStart = e.position;
     dragScrollSec = scrollSec;
     dragTopMidi = topMidi;
+    movingNotes = dragEdited = false;
+
+    const int hit = noteAt (e.position);
+
+    if (hit >= 0)
+    {
+        const int key = view.notes[(size_t) hit].start;
+
+        if (e.mods.isShiftDown())
+        {
+            if (selected.erase (key) == 0)
+                selected.insert (key);
+        }
+        else if (selected.count (key) == 0)
+        {
+            selected = { key };
+        }
+
+        dragNotes.clear();
+        for (auto& n : view.notes)
+            if (selected.count (n.start) > 0)
+                dragNotes.push_back (n);
+
+        movingNotes = ! dragNotes.empty();
+    }
+    else if (e.position.y >= (float) gridY && e.position.x >= (float) gutterW && ! e.mods.isShiftDown())
+    {
+        selected.clear();
+    }
+
+    repaint();
 }
 
 void TimelineView::mouseDrag (const juce::MouseEvent& e)
 {
+    if (movingNotes)
+    {
+        const float dy = e.position.y - dragStart.y;
+        if (! dragEdited && std::abs (dy) < 3.0f)
+            return;
+
+        if (! dragEdited)
+        {
+            engine.pushUndo();
+            dragEdited = true;
+        }
+
+        // Notes land on semitones; hold Option to place them freely.
+        std::vector<contour::Engine::NoteShift> edits;
+        for (auto& n : dragNotes)
+        {
+            float target = shown (n) - dy / pxPerSemi;
+            if (! e.mods.isAltDown())
+                target = std::round (target);
+            edits.push_back ({ n.start, n.end, target - n.pitch });
+        }
+
+        engine.setShifts (edits);
+        return;
+    }
+
     const auto d = e.position - dragStart;
     scrollSec = dragScrollSec - d.x / pxPerSec;
 
@@ -193,24 +311,7 @@ void TimelineView::mouseDrag (const juce::MouseEvent& e)
 
 void TimelineView::mouseMove (const juce::MouseEvent& e)
 {
-    int found = -1;
-
-    if (e.position.x >= (float) gutterW && e.position.y >= (float) gridY)
-    {
-        const double fps = engine.getSampleRate() / engine.getHop();
-        const double frame = secForX (e.position.x) * fps;
-        const float midi = midiForY (e.position.y);
-
-        for (int i = 0; i < (int) view.notes.size(); ++i)
-        {
-            const auto& n = view.notes[(size_t) i];
-            if (frame >= n.start && frame < n.end && std::abs (midi - n.pitch) < 0.6f)
-            {
-                found = i;
-                break;
-            }
-        }
-    }
+    const int found = noteAt (e.position);
 
     if (found != hoverNote)
     {
@@ -228,9 +329,12 @@ void TimelineView::mouseExit (const juce::MouseEvent&)
     }
 }
 
-void TimelineView::mouseDoubleClick (const juce::MouseEvent&)
+void TimelineView::mouseDoubleClick (const juce::MouseEvent& e)
 {
-    zoomToFit();
+    if (noteAt (e.position) >= 0)
+        correctPitch(); // mouseDown has already selected it
+    else
+        zoomToFit();
 }
 
 void TimelineView::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w)
@@ -403,10 +507,20 @@ void TimelineView::paint (juce::Graphics& g)
             if (x1 < left || x0 > (float) w)
                 continue;
 
-            const float yc = yForMidi (n.pitch);
+            const float yc = yForMidi (shown (n));
             const int a = juce::jmax (n.start, view.firstFrame), b = juce::jmin (n.end, viewEnd);
-            const bool hovered = ni == hoverNote;
-            const auto fill = hovered ? col::note.brighter (0.35f) : col::note;
+            const bool hovered = ni == hoverNote, isSelected = selected.count (n.start) > 0;
+            const bool moved = std::abs (n.shift) > 0.005f;
+            const auto base = moved ? col::edited : col::note;
+            const auto fill = hovered ? base.brighter (0.35f) : base;
+
+            if (moved)
+            {
+                // where it was recorded
+                g.setColour (col::note.withAlpha (0.45f));
+                g.drawRoundedRectangle (x0, yForMidi (n.pitch) - maxHalf * 0.7f, juce::jmax (2.0f, x1 - x0),
+                                        maxHalf * 1.4f, 3.0f, 1.0f);
+            }
 
             if (b - a < 3 || x1 - x0 < 5.0f)
             {
@@ -440,8 +554,8 @@ void TimelineView::paint (juce::Graphics& g)
 
             g.setColour (fill.withAlpha (0.78f));
             g.fillPath (blob);
-            g.setColour (fill.brighter (0.5f));
-            g.strokePath (blob, juce::PathStrokeType (1.0f));
+            g.setColour (isSelected ? juce::Colours::white : fill.brighter (0.5f));
+            g.strokePath (blob, juce::PathStrokeType (isSelected ? 1.8f : 1.0f));
 
             // pitch curve
             juce::Path curve;
@@ -453,7 +567,7 @@ void TimelineView::paint (juce::Graphics& g)
 
                 if (f.f0 > 0 && f.conf >= contour::voicedConfidence && std::abs (m - n.pitch) < 3.0f)
                 {
-                    const juce::Point<float> p (xForFrame (i), yForMidi (m));
+                    const juce::Point<float> p (xForFrame (i), yForMidi (m + n.shift));
                     if (open)
                         curve.lineTo (p);
                     else
@@ -473,7 +587,7 @@ void TimelineView::paint (juce::Graphics& g)
             {
                 g.setColour (col::text.withAlpha (0.85f));
                 g.setFont (juce::FontOptions (10.0f));
-                g.drawText (noteName ((int) std::lround (n.pitch)),
+                g.drawText (noteName ((int) std::lround (shown (n))),
                             juce::Rectangle<float> (juce::jmax (x0, left) + 3.0f, yc - maxHalf - 12.0f, 36.0f, 11.0f),
                             juce::Justification::centredLeft, false);
             }
@@ -484,10 +598,10 @@ void TimelineView::paint (juce::Graphics& g)
             g.setColour (col::text.withAlpha (0.7f));
             g.setFont (juce::FontOptions (15.0f));
             g.drawFittedText (proc.hostTransport.load()
-                                  ? "Press play in Live with Capture on, or drop an audio file here."
+                                  ? "Press play in Live with Capture on, or drop an audio file here.\nThen drag notes up or down to change their pitch."
                                   : "Turn Capture on to record the input, or drop an audio file here.",
                               juce::Rectangle<int> (gutterW, gridY, gridW(), gridH()).reduced (20),
-                              juce::Justification::centred, 2);
+                              juce::Justification::centred, 3);
         }
     }
 
@@ -635,14 +749,18 @@ void TimelineView::paint (juce::Graphics& g)
     if (hoverNote >= 0 && hoverNote < (int) view.notes.size())
     {
         const auto& n = view.notes[(size_t) hoverNote];
-        const int nearest = (int) std::lround (n.pitch);
-        const int cents = (int) std::lround ((n.pitch - (float) nearest) * 100.0f);
+        const int nearest = (int) std::lround (shown (n));
+        const int cents = (int) std::lround ((shown (n) - (float) nearest) * 100.0f);
+        const int movedCents = (int) std::lround (n.shift * 100.0f);
 
-        const juce::String text = noteName (nearest) + (cents >= 0 ? "  +" : "  ") + juce::String (cents) + " ct"
-                                + "     start " + juce::String (n.start / fps, 2) + " s"
-                                + "     length " + juce::String ((int) std::lround ((n.end - n.start) / fps * 1000.0)) + " ms";
+        juce::String text = noteName (nearest) + (cents >= 0 ? "  +" : "  ") + juce::String (cents) + " ct"
+                          + "     start " + juce::String (n.start / fps, 2) + " s"
+                          + "     length " + juce::String ((int) std::lround ((n.end - n.start) / fps * 1000.0)) + " ms";
+        if (movedCents != 0)
+            text << "     moved " << (movedCents > 0 ? "+" : "") << movedCents << " ct";
 
-        const juce::Rectangle<float> box ((float) w - 318.0f, top + 8.0f, 310.0f, 24.0f);
+        const float boxW = movedCents != 0 ? 420.0f : 310.0f;
+        const juce::Rectangle<float> box ((float) w - boxW - 8.0f, top + 8.0f, boxW, 24.0f);
         g.setColour (col::lane.withAlpha (0.92f));
         g.fillRoundedRectangle (box, 5.0f);
         g.setColour (col::note);

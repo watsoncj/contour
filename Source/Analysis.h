@@ -26,6 +26,7 @@ struct Note
     int start = 0, end = 0;
     float pitch = 0;       // MIDI note number, fractional
     float level = 0;       // mean rms
+    float shift = 0;       // semitones the user has moved it by
 };
 
 inline float hzToMidi (float hz) { return 69.0f + 12.0f * std::log2 (hz / 440.0f); }

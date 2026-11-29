@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.22)
 set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version")
 set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "Build universal binaries")
 
-project(Contour VERSION 0.1.1 LANGUAGES C CXX)
+project(Contour VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -37,7 +37,7 @@ juce_add_plugin(Contour
     MICROPHONE_PERMISSION_TEXT "Contour analyses the audio input."
     COPY_PLUGIN_AFTER_BUILD ${CONTOUR_INSTALL})
 
-set(CONTOUR_CORE Source/Analysis.cpp Source/Engine.cpp)
+set(CONTOUR_CORE Source/Analysis.cpp Source/Engine.cpp Source/Pitch.cpp)
 
 target_sources(Contour PRIVATE
     ${CONTOUR_CORE}
@@ -48,8 +48,7 @@ target_sources(Contour PRIVATE
 target_compile_definitions(Contour PUBLIC
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
-    JUCE_VST3_CAN_REPLACE_VST2=0
-    JUCE_DISPLAY_SPLASH_SCREEN=0)
+    JUCE_VST3_CAN_REPLACE_VST2=0)
 
 target_link_libraries(Contour
     PRIVATE

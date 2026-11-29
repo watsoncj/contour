@@ -10,10 +10,29 @@ records what passes through it onto a timeline locked to the song position, and 
   its level, with the measured pitch curve through it
 - bars and beats from Live's tempo, plus the playhead
 
-Audio passes through untouched. You can also drop an audio file on the window (or use
-**Load audio...**) to analyse it without playing it through.
+You can also drop an audio file on the window (or use **Load audio...**) to analyse it
+without playing it through.
 
-Contour analyses and displays; it does not edit pitch or timing yet.
+## Changing pitch
+
+Drag a note up or down to retune it. It lands on semitones; hold Option to place it freely.
+Double-click a note, or press **Correct**, to snap it to the nearest semitone. **Correct** and
+**Reset** act on the selected notes, or on every note when nothing is selected. Shift-click
+selects several. **Undo** and **Redo** step through pitch edits.
+
+Edited notes turn violet, with an outline left where they were recorded. When Live plays
+through an edited note, Contour swaps in a pitch-shifted copy of what it captured there
+(formants preserved, length unchanged); everything else is the track's input, untouched.
+
+Things to know:
+
+- Edits play back what was captured at that song position. If you move or change the clip,
+  capture it again.
+- Edited notes play in mono (the capture is a mono mix).
+- Works on monophonic material: one voice or instrument at a time.
+- A file loaded by drag-and-drop sits at the start of the timeline, so its edits are only
+  heard if the same audio plays there in Live.
+- Timing is not editable.
 
 ## Controls
 
@@ -22,11 +41,15 @@ Contour analyses and displays; it does not edit pitch or timing yet.
 | Scroll time / pitch | two-finger scroll, or drag |
 | Zoom time | pinch, or Cmd + scroll |
 | Zoom pitch | Option + scroll |
-| Fit everything | double-click, or **Fit** |
+| Move a note | drag it (Option: free, no snap) |
+| Snap a note to pitch | double-click it |
+| Select several notes | Shift-click |
+| Fit everything | double-click the background, or **Fit** |
 | Note details | hover a note |
 
 **Transients** sets how readily transients are marked. **Follow** keeps the playhead in view.
-The analysis is saved with the Live set; the audio itself is not.
+The analysis, the edits and the captured audio (as FLAC, roughly 3 MB per minute) are saved
+with the Live set.
 
 ## Install
 
@@ -59,3 +82,7 @@ Pitch is tracked per 5 ms hop with YIN (difference function via FFT), transients
 log-magnitude spectral flux with an adaptive threshold. Notes are runs of voiced frames,
 split at silences, transients, and sustained pitch jumps. Range is roughly 50 Hz to 1.6 kHz,
 monophonic material.
+
+Pitch is shifted with TD-PSOLA: the captured audio is cut into pitch-synchronous grains
+that are overlap-added at the new spacing, which keeps formants and duration. Rendering
+happens on the analysis thread; the audio thread only crossfades the finished render in.

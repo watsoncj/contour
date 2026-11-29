@@ -31,7 +31,6 @@ void ContourProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
     for (int c = numIn; c < getTotalNumOutputChannels(); ++c)
         buffer.clear (c, 0, n);
 
-    // Audio passes through untouched; we only listen.
     bool isPlaying = false, haveHostTime = false;
     juce::int64 pos = 0;
 
@@ -99,6 +98,10 @@ void ContourProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
             engine.pushBlock (pos + offset, mono.data(), len);
         }
     }
+
+    // Edited notes play back from the pitch-shifted render; everything else is the input.
+    if (haveHostTime && isPlaying && n > 0)
+        engine.mixEdits (pos, buffer.getArrayOfWritePointers(), juce::jmin (numIn, buffer.getNumChannels()), n);
 
     if (! haveHostTime && isPlaying)
         freeRunPos += n;

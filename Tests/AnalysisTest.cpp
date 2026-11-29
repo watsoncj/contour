@@ -1,5 +1,6 @@
 #include "Engine.h"
 
+#include <algorithm>
 #include <cstdio>
 
 using namespace contour;
@@ -43,6 +44,45 @@ int runFile (const juce::File& f)
     Engine::View v;
     e.copyView (0, 1 << 30, v);
     print (v, e.getSampleRate() / e.getHop());
+
+    // Snap every note to a semitone, then measure how far the shifted audio
+    // really is from the semitone grid.
+    auto offGrid = [] (const Engine::View& view)
+    {
+        std::vector<float> errors;
+        for (auto& n : view.notes)
+            if (n.end - n.start >= 20)
+                errors.push_back (std::abs (n.pitch - std::round (n.pitch)) * 100.0f);
+        std::sort (errors.begin(), errors.end());
+        return errors.empty() ? 0.0f : errors[errors.size() / 2];
+    };
+
+    std::vector<Engine::NoteShift> edits;
+    for (auto& n : v.notes)
+        edits.push_back ({ n.start, n.end, std::round (n.pitch) - n.pitch });
+    e.setShifts (edits);
+    waitUntilIdle (e);
+
+    std::vector<float> wet ((size_t) v.totalFrames * (size_t) e.getHop(), 0.0f);
+    for (size_t pos = 0; pos < wet.size(); pos += 512)
+    {
+        float* channel = wet.data() + pos;
+        e.mixEdits ((juce::int64) pos, &channel, 1, (int) std::min<size_t> (512, wet.size() - pos));
+    }
+
+    Engine second;
+    second.prepare (48000.0);
+    for (size_t pos = 0; pos < wet.size(); pos += 4096)
+    {
+        second.pushBlock ((juce::int64) pos, wet.data() + pos, (int) std::min<size_t> (4096, wet.size() - pos));
+        juce::Thread::sleep (1);
+    }
+    waitUntilIdle (second);
+    Engine::View sv;
+    second.copyView (0, 1 << 30, sv);
+
+    std::printf ("median distance from a semitone (notes over 100 ms): %.1f ct before, %.1f ct after correction (%d -> %d notes)\n",
+                 (double) offGrid (v), (double) offGrid (sv), (int) v.notes.size(), (int) sv.notes.size());
     return 0;
 }
 
@@ -137,6 +177,103 @@ int runSynthetic()
     }
 
     check (v.onsets.size() <= tones.size() + 1, "spurious transients");
+
+    // ---- pitch editing: move two notes, play the result back out, re-analyse it
+    auto noteAt = [&] (const Engine::View& view, double seconds) -> const Note*
+    {
+        for (auto& n : view.notes)
+            if (std::abs (n.start / fps - seconds) < 0.04)
+                return &n;
+        return nullptr;
+    };
+
+    auto playBack = [&] (Engine& engine)
+    {
+        std::vector<float> out (audio);
+        for (size_t pos = 0; pos < out.size(); pos += 512)
+        {
+            float* channel = out.data() + pos;
+            engine.mixEdits ((juce::int64) pos, &channel, 1, (int) std::min<size_t> (512, out.size() - pos));
+        }
+        return out;
+    };
+
+    auto analyse = [&] (const std::vector<float>& signal)
+    {
+        Engine second;
+        second.prepare (sr);
+        for (size_t pos = 0; pos < signal.size(); pos += 4096)
+        {
+            second.pushBlock ((juce::int64) pos, signal.data() + pos, (int) std::min<size_t> (4096, signal.size() - pos));
+            juce::Thread::sleep (1);
+        }
+        waitUntilIdle (second);
+        Engine::View view;
+        second.copyView (0, 1 << 30, view);
+        return view;
+    };
+
+    const std::vector<std::pair<double, float>> moves { { 0.50, 2.0f }, { 1.50, -1.0f }, { 3.50, 0.37f }, { 2.40, -3.0f } };
+    {
+        std::vector<Engine::NoteShift> edits;
+        for (auto& [time, semis] : moves)
+            if (auto* n = noteAt (v, time))
+                edits.push_back ({ n->start, n->end, semis });
+
+        check (edits.size() == moves.size(), "notes to edit not found");
+        e.pushUndo();
+        e.setShifts (edits);
+        waitUntilIdle (e);
+
+        const auto shifted = playBack (e);
+        const auto sv = analyse (shifted);
+        std::printf ("after editing:\n");
+        print (sv, fps);
+        check (sv.notes.size() == tones.size(), "editing changed the number of notes");
+
+        for (auto& t : tones)
+        {
+            float want = (float) t.midi;
+            for (auto& [time, semis] : moves)
+                if (std::abs (time - t.start) < 0.01)
+                    want += semis;
+
+            const auto* n = noteAt (sv, t.start);
+            const auto* before = noteAt (v, t.start);
+            const juce::String name = "edited tone at " + juce::String (t.start, 2) + "s";
+            check (n != nullptr, name + ": missing");
+
+            if (n != nullptr && before != nullptr)
+            {
+                check (std::abs (n->pitch - want) < 0.12f, name + ": pitch " + juce::String (n->pitch, 2) + ", wanted " + juce::String (want, 2));
+                check (std::abs (20.0f * std::log10 (n->level / before->level)) < 2.5f, name + ": level changed");
+            }
+        }
+
+        // untouched material must come back bit for bit
+        bool identical = true;
+        for (auto i = (size_t) (1.05 * sr); i < (size_t) (1.35 * sr); ++i)
+            identical = identical && juce::exactlyEqual (shifted[i], audio[i]);
+        check (identical, "unedited audio was altered");
+
+        // edits and audio survive a save/load, and undo removes them
+        juce::MemoryOutputStream saved;
+        e.saveState (saved);
+        Engine reloaded;
+        juce::MemoryInputStream savedIn (saved.getData(), saved.getDataSize(), false);
+        reloaded.loadState (savedIn);
+        waitUntilIdle (reloaded);
+        const auto rv2 = analyse (playBack (reloaded));
+        const auto* moved = noteAt (rv2, 0.50);
+        check (moved != nullptr && std::abs (moved->pitch - 59.0f) < 0.12f, "edit lost in save/load");
+        std::printf ("state with audio: %d bytes\n", (int) saved.getDataSize());
+
+        e.undo();
+        waitUntilIdle (e);
+        check (playBack (e) == audio, "undo did not restore the original audio");
+        e.redo();
+        waitUntilIdle (e);
+    }
 
     // State round trip keeps the picture.
     juce::MemoryOutputStream out;

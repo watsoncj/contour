@@ -82,6 +82,11 @@ void Engine::copyView (int from, int to, View& v) const
     v.firstFrame = from;
     v.totalFrames = total;
     v.notes = notes;
+    for (auto& n : v.notes)
+    {
+        const auto mid = (size_t) ((n.start + n.end) / 2);
+        n.shift = mid < shift.size() ? shift[mid] : 0.0f;
+    }
     v.onsets = onsets;
     v.peakRms = peakRms;
 }
@@ -105,7 +110,11 @@ void Engine::run()
             worked = iterate();
         }
 
-        if (! worked)
+        if (worked)
+        {
+            idle = false;
+        }
+        else
         {
             if (headerFifo.getNumReady() == 0)
                 idle = true;
@@ -149,6 +158,8 @@ bool Engine::iterate()
         worked = true;
     }
 
+    worked |= renderEdits();
+
     busy = dirtyLo < dirtyHi;
     return worked;
 }
@@ -158,7 +169,10 @@ void Engine::resetData()
     drainFifo (true);
     audio.clear();
     dirty.clear();
+    frameGen.clear();
     dirtyLo = dirtyHi = 0;
+    ++audioGen;
+    renderDirty = true;
 
     {
         const juce::ScopedLock sl (dataLock);
@@ -166,6 +180,9 @@ void Engine::resetData()
         notes.clear();
         onsets.clear();
         peakRms = 0;
+        shift.clear();
+        undoStack.clear();
+        redoStack.clear();
     }
 
     ++version;
@@ -205,6 +222,7 @@ void Engine::ensureFrames (int n)
         return;
 
     dirty.resize ((size_t) n, 0);
+    frameGen.resize ((size_t) n, 0);
     const juce::ScopedLock sl (dataLock);
     frames.resize ((size_t) n);
 }
@@ -247,25 +265,38 @@ void Engine::writeAudio (juce::int64 pos, const float* data, int n)
     if (end <= pos)
         return;
 
-    if ((juce::int64) audio.size() < end)
-        audio.resize ((size_t) end, 0.0f);
-
-    std::copy (data, data + (end - pos), audio.begin() + pos);
-
     const int h = analyzer->hop, half = analyzer->window / 2;
     const int capLo = (int) (pos / h), capHi = (int) ((end - 1) / h);
     const int lo = (int) std::max<juce::int64> (0, (pos - half) / h);
     const int hi = (int) ((end + half - 1) / h);
 
+    // Playing the same material through again is the common case: nothing to redo.
+    const bool same = (juce::int64) audio.size() >= end
+                   && std::equal (data, data + (end - pos), audio.begin() + pos);
+
+    if (! same)
+    {
+        if ((juce::int64) audio.size() < end)
+            audio.resize ((size_t) end, 0.0f);
+
+        std::copy (data, data + (end - pos), audio.begin() + pos);
+        ++audioGen;
+    }
+
     ensureFrames (hi + 1);
+    bool newlyCaptured = false;
 
     {
         const juce::ScopedLock sl (dataLock);
         for (int i = capLo; i <= capHi; ++i)
+        {
+            newlyCaptured |= frames[(size_t) i].captured == 0;
             frames[(size_t) i].captured = 1;
+        }
     }
 
-    markDirty (lo, hi);
+    if (! same || newlyCaptured)
+        markDirty (lo, hi);
 }
 
 void Engine::fetchWindow (int frame, float* dst) const
@@ -323,13 +354,17 @@ int Engine::analyseDirty (int maxFrames)
 
     {
         const juce::ScopedLock sl (dataLock);
+        ++genCounter;
         for (auto& [idx, f] : results)
         {
             const auto captured = frames[(size_t) idx].captured;
             frames[(size_t) idx] = f;
             frames[(size_t) idx].captured = captured;
+            frameGen[(size_t) idx] = genCounter;
         }
     }
+
+    renderDirty = true;
 
     return (int) results.size();
 }
@@ -354,6 +389,214 @@ void Engine::resegment()
     }
 
     ++version;
+}
+
+//==============================================================================
+void Engine::setShifts (const std::vector<NoteShift>& edits)
+{
+    {
+        const juce::ScopedLock sl (dataLock);
+        if (shift.size() < frames.size())
+            shift.resize (frames.size(), 0.0f);
+
+        for (auto& e : edits)
+        {
+            const int a = juce::jlimit (0, (int) shift.size(), e.start), b = juce::jlimit (a, (int) shift.size(), e.end);
+            std::fill (shift.begin() + a, shift.begin() + b, juce::jlimit (-24.0f, 24.0f, e.semitones));
+        }
+    }
+
+    ++editVersion;
+    ++version;
+    idle = false;
+}
+
+void Engine::pushUndo()
+{
+    const juce::ScopedLock sl (dataLock);
+    undoStack.push_back (shift);
+    if (undoStack.size() > 64)
+        undoStack.erase (undoStack.begin());
+    redoStack.clear();
+}
+
+void Engine::undo()
+{
+    {
+        const juce::ScopedLock sl (dataLock);
+        if (undoStack.empty())
+            return;
+        redoStack.push_back (std::move (shift));
+        shift = std::move (undoStack.back());
+        undoStack.pop_back();
+    }
+
+    ++editVersion;
+    ++version;
+    idle = false;
+}
+
+void Engine::redo()
+{
+    {
+        const juce::ScopedLock sl (dataLock);
+        if (redoStack.empty())
+            return;
+        undoStack.push_back (std::move (shift));
+        shift = std::move (redoStack.back());
+        redoStack.pop_back();
+    }
+
+    ++editVersion;
+    ++version;
+    idle = false;
+}
+
+bool Engine::canUndo() const
+{
+    const juce::ScopedLock sl (dataLock);
+    return ! undoStack.empty();
+}
+
+bool Engine::canRedo() const
+{
+    const juce::ScopedLock sl (dataLock);
+    return ! redoStack.empty();
+}
+
+bool Engine::renderEdits()
+{
+    const auto wanted = editVersion.load();
+    if (dirtyLo < dirtyHi || (! renderDirty && wanted == renderedEditVersion))
+        return false;
+
+    renderDirty = false;
+    renderedEditVersion = wanted;
+
+    std::vector<float> local;
+    {
+        const juce::ScopedLock sl (dataLock);
+        local = shift;
+    }
+    local.resize (frames.size(), 0.0f);
+
+    const int h = analyzer->hop;
+    const int padFrames = 8, pad = padFrames * h, mergeGap = 2 * padFrames + 4;
+    const int total = (int) local.size();
+    const double sr = sampleRate.load();
+
+    SegmentList next;
+
+    for (int i = 0; i < total;)
+    {
+        if (juce::exactlyEqual (local[(size_t) i], 0.0f))
+        {
+            ++i;
+            continue;
+        }
+
+        // one run of edited frames, swallowing gaps too short to fade out and back in
+        int first = i, last = i + 1, gap = 0;
+        for (int j = i + 1; j < total && gap <= mergeGap; ++j)
+        {
+            if (juce::exactlyEqual (local[(size_t) j], 0.0f))
+            {
+                ++gap;
+            }
+            else
+            {
+                gap = 0;
+                last = j + 1;
+            }
+        }
+        i = last;
+
+        const auto s0 = std::max<juce::int64> (0, (juce::int64) first * h - pad);
+        const auto s1 = std::min<juce::int64> ((juce::int64) audio.size(), (juce::int64) last * h + pad);
+        if (s1 - s0 < 4 * h)
+            continue; // no audio behind this edit (e.g. restored from an old session)
+
+        juce::uint32 newest = 0;
+        for (int f = std::max (0, first - padFrames - 8); f < std::min (total, last + padFrames + 8); ++f)
+            newest = std::max (newest, frameGen[(size_t) f]);
+
+        std::vector<float> key (local.begin() + first, local.begin() + last);
+        std::shared_ptr<const Segment> reuse;
+        for (auto& old : segments)
+            if (old->firstFrame == first && old->lastFrame == last && old->gen >= newest
+                && old->start == s0 && (juce::int64) old->out.size() == s1 - s0 && old->shifts == key)
+                reuse = old;
+
+        if (reuse == nullptr)
+        {
+            auto seg = std::make_shared<Segment>();
+            seg->start = s0;
+            seg->firstFrame = first;
+            seg->lastFrame = last;
+            seg->gen = genCounter;
+            seg->shifts = std::move (key);
+            seg->out = psolaShift (audio.data() + s0, (int) (s1 - s0), sr,
+                                   [&] (int sample, float& period, float& semis)
+                                   {
+                                       const auto f = (size_t) ((s0 + sample + h / 2) / h);
+                                       if (f >= frames.size())
+                                           return false;
+
+                                       const auto& fr = frames[f];
+                                       semis = local[f];
+                                       if (! fr.captured || fr.f0 <= 0 || fr.conf < 0.6f)
+                                           return false;
+
+                                       period = (float) (sr / fr.f0);
+                                       return true;
+                                   });
+            reuse = seg;
+        }
+
+        next.push_back (reuse);
+    }
+
+    segments = next;
+    auto published = std::make_shared<const SegmentList> (std::move (next));
+
+    {
+        const juce::SpinLock::ScopedLockType sl (renderLock);
+        std::swap (liveSegments, published);
+    }
+
+    return true; // `published` now holds the old list and frees it here, off the audio thread
+}
+
+void Engine::mixEdits (juce::int64 pos, float* const* channels, int numChannels, int n) noexcept
+{
+    const juce::SpinLock::ScopedTryLockType sl (renderLock);
+    if (! sl.isLocked() || liveSegments == nullptr || liveSegments->empty())
+        return;
+
+    const auto& list = *liveSegments;
+    const auto end = pos + n;
+    const float fade = (float) hop.load();
+
+    auto it = std::lower_bound (list.begin(), list.end(), pos,
+                                [] (const std::shared_ptr<const Segment>& s, juce::int64 p)
+                                { return s->start + (juce::int64) s->out.size() <= p; });
+
+    for (; it != list.end() && (*it)->start < end; ++it)
+    {
+        const auto& seg = **it;
+        const auto len = (juce::int64) seg.out.size();
+        const auto from = std::max (pos, seg.start), to = std::min (end, seg.start + len);
+
+        for (auto t = from; t < to; ++t)
+        {
+            const auto idx = t - seg.start;
+            const float g = juce::jlimit (0.0f, 1.0f, (float) std::min (idx, len - 1 - idx) / fade);
+            const float wet = seg.out[(size_t) idx] * g;
+
+            for (int c = 0; c < numChannels; ++c)
+                channels[c][t - pos] = channels[c][t - pos] * (1.0f - g) + wet;
+        }
+    }
 }
 
 void Engine::readFile (const juce::File& file)
@@ -398,9 +641,40 @@ void Engine::readFile (const juce::File& file)
 }
 
 //==============================================================================
+const juce::MemoryBlock& Engine::encodedAudio()
+{
+    if (audioCacheGen == audioGen)
+        return audioCache;
+
+    audioCache.reset();
+    audioCacheGen = audioGen;
+
+    if (! audio.empty())
+    {
+        // The Live set carries the captured audio so edits still play after a reload.
+        std::unique_ptr<juce::OutputStream> stream = std::make_unique<juce::MemoryOutputStream> (audioCache, false);
+        juce::FlacAudioFormat flac;
+        auto writer = flac.createWriterFor (stream, juce::AudioFormatWriterOptions()
+                                                        .withSampleRate (sampleRate.load())
+                                                        .withNumChannels (1)
+                                                        .withBitsPerSample (16));
+        if (writer != nullptr)
+        {
+            const float* channel = audio.data();
+            writer->writeFromFloatArrays (&channel, 1, (int) audio.size());
+            writer.reset();
+        }
+
+        stream.reset();
+    }
+
+    return audioCache;
+}
+
 void Engine::saveState (juce::OutputStream& out)
 {
     const juce::ScopedLock wl (workLock);
+    const auto& flac = encodedAudio();
     const juce::ScopedLock sl (dataLock);
 
     int n = (int) frames.size();
@@ -408,7 +682,7 @@ void Engine::saveState (juce::OutputStream& out)
         --n;
 
     out.writeInt (stateMagic);
-    out.writeInt (1);
+    out.writeInt (2);
     out.writeDouble (sampleRate.load());
     out.writeFloat (sensitivity.load());
     out.writeInt (n);
@@ -426,16 +700,23 @@ void Engine::saveState (juce::OutputStream& out)
             gz.writeFloat (f.lo);
             gz.writeFloat (f.hi);
             gz.writeByte ((char) f.captured);
+            gz.writeFloat ((size_t) i < shift.size() ? shift[(size_t) i] : 0.0f);
         }
     }
 
     out.writeInt ((int) packed.getDataSize());
     out.write (packed.getData(), packed.getDataSize());
+    out.writeInt ((int) flac.getSize());
+    out.write (flac.getData(), flac.getSize());
 }
 
 void Engine::loadState (juce::InputStream& in)
 {
-    if (in.readInt() != stateMagic || in.readInt() != 1)
+    if (in.readInt() != stateMagic)
+        return;
+
+    const int format = in.readInt();
+    if (format != 1 && format != 2)
         return;
 
     const double sr = in.readDouble();
@@ -451,11 +732,13 @@ void Engine::loadState (juce::InputStream& in)
         return;
 
     std::vector<Frame> loaded ((size_t) n);
+    std::vector<float> loadedShift ((size_t) n, 0.0f);
     {
         juce::MemoryInputStream mem (packed, false);
         juce::GZIPDecompressorInputStream gz (mem);
-        for (auto& f : loaded)
+        for (size_t i = 0; i < loaded.size(); ++i)
         {
+            auto& f = loaded[i];
             f.f0 = gz.readFloat();
             f.conf = gz.readFloat();
             f.rms = gz.readFloat();
@@ -463,6 +746,29 @@ void Engine::loadState (juce::InputStream& in)
             f.lo = gz.readFloat();
             f.hi = gz.readFloat();
             f.captured = (uint8_t) gz.readByte();
+            if (format >= 2)
+                loadedShift[i] = juce::jlimit (-24.0f, 24.0f, gz.readFloat());
+        }
+    }
+
+    std::vector<float> loadedAudio;
+    if (format >= 2)
+    {
+        const int flacSize = in.readInt();
+        juce::MemoryBlock flacData;
+        if (flacSize > 0 && in.readIntoMemoryBlock (flacData, flacSize) == (size_t) flacSize)
+        {
+            juce::FlacAudioFormat flac;
+            std::unique_ptr<juce::AudioFormatReader> reader (
+                flac.createReaderFor (new juce::MemoryInputStream (flacData, false), true));
+
+            if (reader != nullptr && reader->lengthInSamples > 0
+                && reader->lengthInSamples <= (juce::int64) (maxSeconds * sr) + 1)
+            {
+                loadedAudio.resize ((size_t) reader->lengthInSamples);
+                float* channel = loadedAudio.data();
+                reader->read (&channel, 1, 0, (int) loadedAudio.size());
+            }
         }
     }
 
@@ -476,13 +782,20 @@ void Engine::loadState (juce::InputStream& in)
     sensitivity = juce::jlimit (0.0f, 1.0f, sens);
     appliedSensitivity = sensitivity.load();
 
+    audio = std::move (loadedAudio);
+    ++audioGen;
     dirty.assign ((size_t) n, 0);
+    frameGen.assign ((size_t) n, 0);
     {
         const juce::ScopedLock sl (dataLock);
         frames = std::move (loaded);
+        shift = std::move (loadedShift);
     }
 
     resegment();
+    renderDirty = true;
+    ++editVersion;
+    idle = false;
 }
 
 } // namespace contour

@@ -1,4 +1,4 @@
-// Renders the plugin editor offscreen to a PNG: ContourSnapshot <audio file> <out.png>
+// Renders the plugin editor offscreen to a PNG: ContourSnapshot <audio file> <out.png> [correct]
 
 #include "PluginEditor.h"
 
@@ -23,7 +23,15 @@ int main (int argc, char** argv)
 
     for (auto* child : editor->getChildren())
         if (auto* timeline = dynamic_cast<TimelineView*> (child))
+        {
+            if (argc > 3)
+            {
+                timeline->correctPitch();
+                juce::Thread::sleep (300);
+            }
+
             timeline->zoomToFit();
+        }
 
     const auto image = editor->createComponentSnapshot (editor->getLocalBounds(), true, 2.0f);
     const auto out = cwd.getChildFile (argv[2]);

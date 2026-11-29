@@ -25,7 +25,8 @@ private:
     TimelineView timeline;
 
     juce::TextButton captureButton { "Capture" }, followButton { "Follow" },
-                     loadButton { "Load audio..." }, fitButton { "Fit" }, clearButton { "Clear" };
+                     loadButton { "Load audio..." }, fitButton { "Fit" }, clearButton { "Clear" },
+                     correctButton { "Correct" }, resetButton { "Reset" }, undoButton { "Undo" }, redoButton { "Redo" };
     juce::Slider sensitivity;
     juce::Label sensitivityLabel, status;
     std::unique_ptr<juce::FileChooser> chooser;

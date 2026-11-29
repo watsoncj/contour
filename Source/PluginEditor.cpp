@@ -44,6 +44,13 @@ ContourEditor::ContourEditor (ContourProcessor& p)
     };
 
     fitButton.onClick = [this] { timeline.zoomToFit(); };
+
+    correctButton.setTooltip ("Snap the selected notes (or all notes) to the nearest semitone");
+    correctButton.onClick = [this] { timeline.correctPitch(); };
+    resetButton.setTooltip ("Return the selected notes (or all notes) to their recorded pitch");
+    resetButton.onClick = [this] { timeline.resetPitch(); };
+    undoButton.onClick = [this] { proc.engine.undo(); };
+    redoButton.onClick = [this] { proc.engine.redo(); };
     clearButton.onClick = [this] { proc.clearAll(); };
 
     sensitivity.setSliderStyle (juce::Slider::LinearHorizontal);
@@ -57,13 +64,14 @@ ContourEditor::ContourEditor (ContourProcessor& p)
     status.setJustificationType (juce::Justification::centredRight);
 
     for (auto* c : std::initializer_list<juce::Component*> { &timeline, &captureButton, &followButton, &loadButton,
-                                                             &fitButton, &clearButton, &sensitivity,
+                                                             &fitButton, &clearButton, &correctButton,
+                                                             &resetButton, &undoButton, &redoButton, &sensitivity,
                                                              &sensitivityLabel, &status })
         addAndMakeVisible (c);
 
     setResizable (true, true);
-    setResizeLimits (640, 360, 2400, 1600);
-    setSize (1000, 580);
+    setResizeLimits (940, 360, 2400, 1600);
+    setSize (1080, 600);
     startTimerHz (5);
 }
 
@@ -91,9 +99,17 @@ void ContourEditor::resized()
     fitButton.setBounds (bar.removeFromLeft (44));
     bar.removeFromLeft (6);
     clearButton.setBounds (bar.removeFromLeft (58));
+    bar.removeFromLeft (16);
+    correctButton.setBounds (bar.removeFromLeft (66));
+    bar.removeFromLeft (6);
+    resetButton.setBounds (bar.removeFromLeft (56));
+    bar.removeFromLeft (6);
+    undoButton.setBounds (bar.removeFromLeft (52));
+    bar.removeFromLeft (6);
+    redoButton.setBounds (bar.removeFromLeft (52));
     bar.removeFromLeft (10);
     sensitivityLabel.setBounds (bar.removeFromLeft (74));
-    sensitivity.setBounds (bar.removeFromLeft (130));
+    sensitivity.setBounds (bar.removeFromLeft (100));
     status.setBounds (bar);
 
     timeline.setBounds (area);
@@ -110,6 +126,9 @@ void ContourEditor::timerCallback()
     text << notes << (notes == 1 ? " note" : " notes") << "  |  "
          << onsets << (onsets == 1 ? " transient" : " transients");
     status.setText (text, juce::dontSendNotification);
+
+    undoButton.setEnabled (proc.engine.canUndo());
+    redoButton.setEnabled (proc.engine.canRedo());
 
     if (captureButton.getToggleState() != proc.capture.load())
         captureButton.setToggleState (proc.capture.load(), juce::dontSendNotification);

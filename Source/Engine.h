@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Analysis.h"
+#include "Pitch.h"
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <atomic>
 
@@ -48,6 +49,26 @@ public:
     void copyView (int fromFrame, int toFrame, View&) const;
     void getCounts (int& numNotes, int& numOnsets) const;
 
+    //==============================================================================
+    // Pitch edits. A shift is stored per analysis frame, so it survives the notes
+    // being re-detected; editing a note sets the shift for the frames it covers.
+    struct NoteShift
+    {
+        int start = 0, end = 0;
+        float semitones = 0;
+    };
+
+    void setShifts (const std::vector<NoteShift>&);
+    void pushUndo();
+    void undo();
+    void redo();
+    bool canUndo() const;
+    bool canRedo() const;
+
+    /** Audio thread: replaces the stretches of this block that have been edited
+        with the pitch-shifted render, crossfading at the edges. */
+    void mixEdits (juce::int64 timelineSample, float* const* channels, int numChannels, int numSamples) noexcept;
+
     void saveState (juce::OutputStream&);
     void loadState (juce::InputStream&);
 
@@ -69,6 +90,19 @@ private:
     void fetchWindow (int frame, float* dst) const;
     int analyseDirty (int maxFrames);
     void resegment();
+    bool renderEdits();
+    const juce::MemoryBlock& encodedAudio();
+
+    struct Segment
+    {
+        juce::int64 start = 0;      // timeline sample of out[0]
+        std::vector<float> out;
+        int firstFrame = 0, lastFrame = 0;
+        std::vector<float> shifts;  // the edit it was rendered from
+        juce::uint32 gen = 0;
+    };
+
+    using SegmentList = std::vector<std::shared_ptr<const Segment>>;
 
     static constexpr double maxSeconds = 20.0 * 60.0;
 
@@ -87,6 +121,16 @@ private:
     int dirtyLo = 0, dirtyHi = 0; // [lo, hi), empty when lo >= hi
     float appliedSensitivity = -1.0f;
     std::vector<std::pair<int, Frame>> results;
+    std::vector<juce::uint32> frameGen;   // generation in which each frame last changed
+    juce::uint32 genCounter = 1, renderedEditVersion = 0;
+    bool renderDirty = false;
+    SegmentList segments;                 // the worker's copy of what is live
+    juce::MemoryBlock audioCache;
+    juce::uint32 audioGen = 1, audioCacheGen = 0;
+
+    // worker -> audio thread: the audio thread only ever try-locks this
+    juce::SpinLock renderLock;
+    std::shared_ptr<const SegmentList> liveSegments;
 
     // shared with the UI, guarded by dataLock (only the worker writes)
     mutable juce::CriticalSection dataLock;
@@ -95,11 +139,13 @@ private:
     std::vector<int> onsets;
     float peakRms = 0;
     juce::File pendingFile;
+    std::vector<float> shift;             // semitones per frame; may be shorter than frames
+    std::vector<std::vector<float>> undoStack, redoStack;
 
     std::atomic<double> sampleRate { 44100.0 };
     std::atomic<int> hop { 256 };
     std::atomic<float> sensitivity { 0.6f };
-    std::atomic<juce::uint32> version { 0 };
+    std::atomic<juce::uint32> version { 0 }, editVersion { 0 };
     std::atomic<bool> clearRequested { false }, busy { false }, idle { true };
 };
 

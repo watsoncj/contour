@@ -2,6 +2,7 @@
 
 #include "PluginProcessor.h"
 #include <juce_gui_basics/juce_gui_basics.h>
+#include <set>
 
 /** Piano-roll timeline: waveform lane with transients on top, detected notes
     and their pitch curves below. */
@@ -22,6 +23,11 @@ public:
 
     void zoomToFit();
 
+    /** Snap the selected notes (or all of them, with nothing selected) to the nearest semitone. */
+    void correctPitch();
+    /** Put the selected notes (or all of them) back where they were recorded. */
+    void resetPitch();
+
     bool follow = true;
 
 private:
@@ -37,6 +43,8 @@ private:
     void zoomTime (double factor, float anchorX);
     void clampView();
     void centrePitchOnNotes (bool force);
+    int noteAt (juce::Point<float>) const;
+    std::vector<contour::Note> editTargets() const;
 
     int gridW() const { return juce::jmax (1, getWidth() - gutterW); }
     int gridH() const { return juce::jmax (1, getHeight() - gridY); }
@@ -61,4 +69,8 @@ private:
     double dragScrollSec = 0.0;
     float dragTopMidi = 0.0f;
     int hoverNote = -1;
+
+    std::set<int> selected;               // notes, by start frame
+    std::vector<contour::Note> dragNotes; // the selection as it was when the drag began
+    bool movingNotes = false, dragEdited = false;
 };
