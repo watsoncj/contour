@@ -15,10 +15,21 @@ without playing it through.
 
 ## Changing pitch
 
-Drag a note up or down to retune it. It lands on semitones; hold Option to place it freely.
-Double-click a note, or press **Correct**, to snap it to the nearest semitone. **Correct** and
-**Reset** act on the selected notes, or on every note when nothing is selected. Shift-click
-selects several. **Undo** and **Redo** step through pitch edits.
+- **Drag a note** up or down to retune it. It lands on the chosen scale; hold Option to
+  place it freely. While the mouse is down the note sounds, held, at the pitch it is on.
+- **Select** by clicking, Shift-clicking, or dragging a box over empty background.
+  A drag moves the whole selection.
+- **Correct** (or double-clicking a note) moves notes onto the scale, using the settings
+  beside it. It acts on the selection, or on every note when nothing is selected.
+  - **Amount**: how far towards the scale note to go. 100 % lands on it exactly.
+  - **Flatten**: how much of the drift and vibrato within the note to iron out.
+  - **Scale**: key and scale that notes snap to. Rows outside the scale are dimmed.
+  - **A4**: reference tuning. The pitch grid, and everything that snaps to it, follows.
+- **Knife**: with it on, click a note to split it there. The pieces are separate notes
+  that move independently. Option-click a cut to rejoin.
+- **Reset** returns notes to their recorded pitch. **Undo** and **Redo** cover pitch
+  edits and cuts.
+- **Double-click any slider** to return it to its default.
 
 Edited notes turn violet, with an outline left where they were recorded. When Live plays
 through an edited note, Contour swaps in a pitch-shifted copy of what it captured there
@@ -38,17 +49,19 @@ Things to know:
 
 | Action | Gesture |
 | --- | --- |
-| Scroll time / pitch | two-finger scroll, or drag |
+| Scroll time / pitch | two-finger scroll; drag the ruler to scroll time |
 | Zoom time | pinch, or Cmd + scroll |
 | Zoom pitch | Option + scroll |
-| Move a note | drag it (Option: free, no snap) |
-| Snap a note to pitch | double-click it |
-| Select several notes | Shift-click |
+| Move notes, and hear them | drag (Option: free, no snap) |
+| Correct a note | double-click it |
+| Select several notes | Shift-click, or drag a box on the background |
+| Split a note | Knife, then click it (Option-click a cut to rejoin) |
+| Reset a slider | double-click it |
 | Fit everything | double-click the background, or **Fit** |
 | Note details | hover a note |
 
 **Transients** sets how readily transients are marked. **Follow** keeps the playhead in view.
-The analysis, the edits and the captured audio (as FLAC, roughly 3 MB per minute) are saved
+The analysis, the edits, the cuts, the correction settings and the captured audio (as FLAC, roughly 3 MB per minute) are saved
 with the Live set.
 
 ## Install

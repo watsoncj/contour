@@ -1,6 +1,8 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 
+static constexpr juce::int32 settingsMagic = 0x43534554; // 'CSET'
+
 ContourProcessor::ContourProcessor()
     : AudioProcessor (BusesProperties()
                           .withInput ("Input", juce::AudioChannelSet::stereo(), true)
@@ -106,6 +108,8 @@ void ContourProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
     if (! haveHostTime && isPlaying)
         freeRunPos += n;
 
+    audition.process (buffer.getArrayOfWritePointers(), buffer.getNumChannels(), n);
+
     hostTransport = haveHostTime;
     playing = isPlaying;
     playheadSample = (double) (haveHostTime ? pos : freeRunPos);
@@ -122,6 +126,13 @@ void ContourProcessor::getStateInformation (juce::MemoryBlock& dest)
     juce::MemoryOutputStream out (dest, false);
     out.writeBool (capture.load());
     engine.saveState (out);
+
+    out.writeInt (settingsMagic);
+    out.writeFloat (correctAmount.load());
+    out.writeFloat (correctFlatten.load());
+    out.writeInt (scaleKey.load());
+    out.writeInt (scaleType.load());
+    out.writeFloat (tuningA4.load());
 }
 
 void ContourProcessor::setStateInformation (const void* data, int size)
@@ -132,6 +143,15 @@ void ContourProcessor::setStateInformation (const void* data, int size)
     juce::MemoryInputStream in (data, (size_t) size, false);
     capture = in.readBool();
     engine.loadState (in);
+
+    if (! in.isExhausted() && in.readInt() == settingsMagic)
+    {
+        correctAmount = juce::jlimit (0.0f, 1.0f, in.readFloat());
+        correctFlatten = juce::jlimit (0.0f, 1.0f, in.readFloat());
+        scaleKey = juce::jlimit (0, 11, in.readInt());
+        scaleType = juce::jlimit (0, 4, in.readInt());
+        tuningA4 = juce::jlimit (400.0f, 480.0f, in.readFloat());
+    }
 }
 
 juce::AudioProcessorEditor* ContourProcessor::createEditor()

@@ -9,26 +9,30 @@ FrameAnalyzer::FrameAnalyzer (double sr) : sampleRate (sr)
 {
     const int scale = sr > 100000.0 ? 4 : (sr > 50000.0 ? 2 : 1);
     hop = 256 * scale;
-    window = 2048 * scale;
+    core = 1024 * scale;
+    window = 4096 * scale;
 
-    int order = 0;
-    while ((1 << order) < window)
-        ++order;
+    auto orderOf = [] (int size)
+    {
+        int order = 0;
+        while ((1 << order) < size)
+            ++order;
+        return order;
+    };
 
-    yinFft = std::make_unique<juce::dsp::FFT> (order);
-    fluxFft = std::make_unique<juce::dsp::FFT> (order - 1);
+    yinFft = std::make_unique<juce::dsp::FFT> (orderOf (window));
+    fluxFft = std::make_unique<juce::dsp::FFT> (orderOf (core));
 
     a.assign ((size_t) window * 2, 0.0f);
     b.assign ((size_t) window * 2, 0.0f);
-    df.assign ((size_t) window / 2 + 2, 1.0f);
-    fluxBuf.assign ((size_t) window, 0.0f);
+    fluxBuf.assign ((size_t) core * 2, 0.0f);
+    energy.assign ((size_t) window + 1, 0.0);
 
-    const int m = window / 2;
-    hann.resize ((size_t) m);
-    for (int i = 0; i < m; ++i)
-        hann[(size_t) i] = 0.5f - 0.5f * std::cos (juce::MathConstants<float>::twoPi * (float) i / (float) m);
+    hann.resize ((size_t) core);
+    for (int i = 0; i < core; ++i)
+        hann[(size_t) i] = 0.5f - 0.5f * std::cos (juce::MathConstants<float>::twoPi * (float) i / (float) core);
 
-    // Measure the forward+inverse gain so the autocorrelation is scaled correctly
+    // Measure the forward+inverse gain so the correlation is scaled correctly
     // whichever FFT backend JUCE picked.
     a[0] = 1.0f;
     yinFft->performRealOnlyForwardTransform (a.data());
@@ -36,23 +40,23 @@ FrameAnalyzer::FrameAnalyzer (double sr) : sampleRate (sr)
     roundTrip = std::abs (a[0]) > 1.0e-9f ? 1.0f / a[0] : 1.0f;
 
     tauMin = std::max (2, (int) (sr / 1600.0));
-    tauMax = std::min (window / 2 - 2, (int) (sr / 50.0));
+    tauMax = std::min ((window - core) / 2 - 4, (int) (sr / 45.0));
+    df.assign ((size_t) tauMax + 3, 1.0f);
 }
 
 void FrameAnalyzer::magnitudes (const float* x, std::vector<float>& mag)
 {
-    const int m = window / 2;
-    const float* src = x + window / 4;
+    const float* src = x + (window - core) / 2;
 
-    for (int i = 0; i < m; ++i)
+    for (int i = 0; i < core; ++i)
         fluxBuf[(size_t) i] = src[i] * hann[(size_t) i];
-    std::fill (fluxBuf.begin() + m, fluxBuf.end(), 0.0f);
+    std::fill (fluxBuf.begin() + core, fluxBuf.end(), 0.0f);
 
     fluxFft->performRealOnlyForwardTransform (fluxBuf.data(), true);
 
     const int bins = numBins();
     mag.resize ((size_t) bins);
-    const float norm = 4.0f / (float) m;
+    const float norm = 4.0f / (float) core;
     for (int k = 0; k < bins; ++k)
         mag[(size_t) k] = norm * std::hypot (fluxBuf[(size_t) (2 * k)], fluxBuf[(size_t) (2 * k + 1)]);
 }
@@ -71,18 +75,16 @@ void FrameAnalyzer::analyse (const float* x, const std::vector<float>& prevMag, 
         out.flux = flux;
     }
 
-    const int w = window / 2;
+    const int n = window, w = core;
+    const int p0 = (n - w) / 2; // where the core starts
+
+    double e0 = 0;
+    for (int i = 0; i < w; ++i)
+        e0 += (double) x[p0 + i] * x[p0 + i];
+    out.rms = (float) std::sqrt (e0 / w);
 
     {
-        double sum = 0;
-        const float* c = x + window / 4;
-        for (int i = 0; i < w; ++i)
-            sum += (double) c[i] * c[i];
-        out.rms = (float) std::sqrt (sum / w);
-    }
-
-    {
-        const float* h = x + w;
+        const float* h = x + n / 2;
         float lo = h[0], hi = h[0];
         for (int i = 1; i < hop; ++i)
         {
@@ -93,15 +95,21 @@ void FrameAnalyzer::analyse (const float* x, const std::vector<float>& prevMag, 
         out.hi = hi;
     }
 
-    // ---- YIN, with the difference function computed through an FFT cross-correlation
+    // ---- YIN. The core is compared with itself shifted both later and earlier,
+    // so the measurement is centred in time on the frame rather than lagging it.
+    // Both directions come out of one FFT cross-correlation.
     double total = 0;
-    for (int i = 0; i < window; ++i)
+    energy[0] = 0.0;
+    for (int i = 0; i < n; ++i)
+    {
         total += (double) x[i] * x[i];
-    if (total < 1.0e-8 * window)
+        energy[(size_t) i + 1] = total;
+    }
+
+    if (e0 < 1.0e-8 * w)
         return;
 
-    const int n = window;
-    std::copy (x, x + w, a.begin());
+    std::copy (x + p0, x + p0 + w, a.begin());
     std::fill (a.begin() + w, a.end(), 0.0f);
     std::copy (x, x + n, b.begin());
     std::fill (b.begin() + n, b.end(), 0.0f);
@@ -119,16 +127,18 @@ void FrameAnalyzer::analyse (const float* x, const std::vector<float>& prevMag, 
 
     yinFft->performRealOnlyInverseTransform (a.data());
 
-    double e0 = 0;
-    for (int j = 0; j < w; ++j)
-        e0 += (double) x[j] * x[j];
+    // a[s] is now the correlation of the core with the window starting at s.
+    auto difference = [&] (int s)
+    {
+        const double shifted = energy[(size_t) (s + w)] - energy[(size_t) s];
+        return std::max (0.0, e0 + shifted - 2.0 * (double) (a[(size_t) s] * roundTrip));
+    };
 
-    double e = e0, cum = 0;
+    double cum = 0;
     df[0] = 1.0f;
     for (int tau = 1; tau <= tauMax + 1; ++tau)
     {
-        e += (double) x[tau + w - 1] * x[tau + w - 1] - (double) x[tau - 1] * x[tau - 1];
-        const double d = std::max (0.0, e0 + e - 2.0 * (double) (a[(size_t) tau] * roundTrip));
+        const double d = difference (p0 + tau) + difference (p0 - tau);
         cum += d;
         df[(size_t) tau] = cum > 0 ? (float) (d * tau / cum) : 1.0f;
     }
@@ -222,7 +232,8 @@ std::vector<int> pickOnsets (const std::vector<Frame>& fr, double fps, float sen
 }
 
 //==============================================================================
-std::vector<Note> segmentNotes (const std::vector<Frame>& fr, const std::vector<int>& onsets, double fps)
+std::vector<Note> segmentNotes (const std::vector<Frame>& fr, const std::vector<int>& onsets, double fps,
+                                const std::vector<int>& cuts)
 {
     std::vector<Note> notes;
     const int n = (int) fr.size();
@@ -251,13 +262,20 @@ std::vector<Note> segmentNotes (const std::vector<Frame>& fr, const std::vector<
         if (o >= 0 && o < n)
             isOnset[(size_t) o] = 1;
 
+    std::vector<uint8_t> isCut ((size_t) n, 0);
+    for (int c : cuts)
+        if (c >= 0 && c < n)
+            isCut[(size_t) c] = 1;
+
     std::vector<float> scratch;
     int start = -1, lastVoiced = -1, devRun = 0, devStart = -1, count = 0;
     double sum = 0;
+    bool startedByCut = false;
 
-    auto close = [&] (int endExclusive)
+    // Pieces made with the knife are kept however short they are.
+    auto close = [&] (int endExclusive, bool endsAtCut = false)
     {
-        if (start >= 0 && endExclusive - start >= minLen)
+        if (start >= 0 && endExclusive - start >= ((endsAtCut || startedByCut) ? 2 : minLen))
         {
             scratch.clear();
             double level = 0;
@@ -278,17 +296,29 @@ std::vector<Note> segmentNotes (const std::vector<Frame>& fr, const std::vector<
 
         start = -1;
         devRun = 0;
+        startedByCut = endsAtCut;
     };
 
     for (int i = 0; i < n; ++i)
     {
-        if (start >= 0 && isOnset[(size_t) i] && i - start >= minLen)
+        if (isCut[(size_t) i])
+        {
+            if (start >= 0)
+                close (std::min (i, lastVoiced + 1), true);
+            else
+                startedByCut = true;
+        }
+        else if (start >= 0 && isOnset[(size_t) i] && i - start >= minLen)
+        {
             close (std::min (i, lastVoiced + 1));
+        }
 
         if (! voiced (i))
         {
             if (start >= 0 && i - lastVoiced > maxGap)
                 close (lastVoiced + 1);
+            if (start < 0 && i - lastVoiced > maxGap)
+                startedByCut = false;
             continue;
         }
 

@@ -2,6 +2,7 @@
 
 #include "Analysis.h"
 #include "Pitch.h"
+#include "Audition.h"
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <atomic>
 
@@ -43,6 +44,8 @@ public:
         int totalFrames = 0;
         std::vector<Note> notes;     // all notes
         std::vector<int> onsets;     // all transients
+        std::vector<float> shifts;   // semitone shift of each frame in `frames`
+        std::vector<int> cuts;       // frames where the knife has split a note
         float peakRms = 0;
     };
 
@@ -58,7 +61,28 @@ public:
         float semitones = 0;
     };
 
-    void setShifts (const std::vector<NoteShift>&);
+    /** Sets the shift over each range, or adds to what is there when `relative`. */
+    void setShifts (const std::vector<NoteShift>&, bool relative = false);
+
+    struct Correction
+    {
+        int start = 0, end = 0;
+        float pitch = 0;        // the note's own pitch, as a MIDI number
+        float centreShift = 0;  // how far to move the note as a whole
+    };
+
+    /** Moves each note by its centreShift and, with `flatten` above 0, irons out
+        that much of the drift and vibrato around the note's pitch. */
+    void applyCorrection (const std::vector<Correction>&, float flatten);
+
+    /** Cuts a windowed two-period grain from the middle of a note, for auditioning.
+        Returns false when there is no audio or no pitch to work from. */
+    bool grainForNote (int start, int end, std::vector<float>& grain, float& periodSamples, float& midi);
+
+    /** The knife: notes are always split at a cut frame. */
+    void addCut (int frame);
+    void removeCut (int frame);
+
     void pushUndo();
     void undo();
     void redo();
@@ -140,12 +164,19 @@ private:
     float peakRms = 0;
     juce::File pendingFile;
     std::vector<float> shift;             // semitones per frame; may be shorter than frames
-    std::vector<std::vector<float>> undoStack, redoStack;
+    std::vector<int> cuts;                // sorted
+    struct EditState
+    {
+        std::vector<float> shift;
+        std::vector<int> cuts;
+    };
+    std::vector<EditState> undoStack, redoStack;
 
     std::atomic<double> sampleRate { 44100.0 };
     std::atomic<int> hop { 256 };
     std::atomic<float> sensitivity { 0.6f };
-    std::atomic<juce::uint32> version { 0 }, editVersion { 0 };
+    std::atomic<juce::uint32> version { 0 }, editVersion { 0 }, cutsVersion { 0 };
+    juce::uint32 appliedCutsVersion = 0;
     std::atomic<bool> clearRequested { false }, busy { false }, idle { true };
 };
 

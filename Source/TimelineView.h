@@ -1,6 +1,7 @@
 #pragma once
 
 #include "PluginProcessor.h"
+#include "Scales.h"
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <set>
 
@@ -15,6 +16,7 @@ public:
     void paint (juce::Graphics&) override;
     void mouseDown (const juce::MouseEvent&) override;
     void mouseDrag (const juce::MouseEvent&) override;
+    void mouseUp (const juce::MouseEvent&) override;
     void mouseMove (const juce::MouseEvent&) override;
     void mouseExit (const juce::MouseEvent&) override;
     void mouseDoubleClick (const juce::MouseEvent&) override;
@@ -27,6 +29,9 @@ public:
     void correctPitch();
     /** Put the selected notes (or all of them) back where they were recorded. */
     void resetPitch();
+
+    /** Knife mode: clicking a note splits it there; Option-click removes a cut. */
+    void setKnife (bool);
 
     bool follow = true;
 
@@ -45,6 +50,11 @@ private:
     void centrePitchOnNotes (bool force);
     int noteAt (juce::Point<float>) const;
     std::vector<contour::Note> editTargets() const;
+    float tuneOffset() const;
+    float disp (const contour::Note&) const;   // pitch as drawn: edited, on the tuned grid
+    float snap (float displayPitch) const;
+    void startAudition (const contour::Note&);
+    void setAuditionPitch (float midi);
 
     int gridW() const { return juce::jmax (1, getWidth() - gutterW); }
     int gridH() const { return juce::jmax (1, getHeight() - gridY); }
@@ -72,5 +82,10 @@ private:
 
     std::set<int> selected;               // notes, by start frame
     std::vector<contour::Note> dragNotes; // the selection as it was when the drag began
-    bool movingNotes = false, dragEdited = false;
+    std::vector<float> dragApplied;       // how far each has been moved so far
+    int dragHit = -1;                     // which of dragNotes is under the pointer
+    bool movingNotes = false, dragEdited = false, selecting = false, panning = false, knife = false;
+    std::set<int> baseSelection;
+    juce::Rectangle<float> marquee;
+    float knifeX = 0;
 };

@@ -84,9 +84,17 @@ void Engine::copyView (int from, int to, View& v) const
     v.notes = notes;
     for (auto& n : v.notes)
     {
-        const auto mid = (size_t) ((n.start + n.end) / 2);
-        n.shift = mid < shift.size() ? shift[mid] : 0.0f;
+        const int b = juce::jmin (n.end, (int) shift.size());
+        double sum = 0;
+        for (int i = n.start; i < b; ++i)
+            sum += shift[(size_t) i];
+        n.shift = n.end > n.start ? (float) (sum / (n.end - n.start)) : 0.0f;
     }
+
+    v.cuts = cuts;
+    v.shifts.assign ((size_t) (to - from), 0.0f);
+    for (int i = from; i < juce::jmin (to, (int) shift.size()); ++i)
+        v.shifts[(size_t) (i - from)] = shift[(size_t) i];
     v.onsets = onsets;
     v.peakRms = peakRms;
 }
@@ -151,9 +159,12 @@ bool Engine::iterate()
     const int analysed = analyseDirty (512);
     const float s = sensitivity.load();
 
-    if (analysed > 0 || ! juce::exactlyEqual (s, appliedSensitivity))
+    const auto wantedCuts = cutsVersion.load();
+
+    if (analysed > 0 || ! juce::exactlyEqual (s, appliedSensitivity) || wantedCuts != appliedCutsVersion)
     {
         appliedSensitivity = s;
+        appliedCutsVersion = wantedCuts;
         resegment();
         worked = true;
     }
@@ -181,6 +192,7 @@ void Engine::resetData()
         onsets.clear();
         peakRms = 0;
         shift.clear();
+        cuts.clear();
         undoStack.clear();
         redoStack.clear();
     }
@@ -373,8 +385,14 @@ void Engine::resegment()
 {
     // Only this thread mutates `frames`, so reading it here without the lock is safe.
     const double fps = sampleRate.load() / hop.load();
+    std::vector<int> localCuts;
+    {
+        const juce::ScopedLock sl (dataLock);
+        localCuts = cuts;
+    }
+
     auto newOnsets = pickOnsets (frames, fps, appliedSensitivity);
-    auto newNotes = segmentNotes (frames, newOnsets, fps);
+    auto newNotes = segmentNotes (frames, newOnsets, fps, localCuts);
 
     float peak = 0;
     for (auto& f : frames)
@@ -392,7 +410,7 @@ void Engine::resegment()
 }
 
 //==============================================================================
-void Engine::setShifts (const std::vector<NoteShift>& edits)
+void Engine::setShifts (const std::vector<NoteShift>& edits, bool relative)
 {
     {
         const juce::ScopedLock sl (dataLock);
@@ -402,7 +420,8 @@ void Engine::setShifts (const std::vector<NoteShift>& edits)
         for (auto& e : edits)
         {
             const int a = juce::jlimit (0, (int) shift.size(), e.start), b = juce::jlimit (a, (int) shift.size(), e.end);
-            std::fill (shift.begin() + a, shift.begin() + b, juce::jlimit (-24.0f, 24.0f, e.semitones));
+            for (int i = a; i < b; ++i)
+                shift[(size_t) i] = juce::jlimit (-24.0f, 24.0f, relative ? shift[(size_t) i] + e.semitones : e.semitones);
         }
     }
 
@@ -411,10 +430,121 @@ void Engine::setShifts (const std::vector<NoteShift>& edits)
     idle = false;
 }
 
+void Engine::applyCorrection (const std::vector<Correction>& corrections, float flatten)
+{
+    {
+        const juce::ScopedLock sl (dataLock);
+        if (shift.size() < frames.size())
+            shift.resize (frames.size(), 0.0f);
+
+        for (auto& c : corrections)
+        {
+            const int a = juce::jlimit (0, (int) shift.size(), c.start), b = juce::jlimit (a, (int) shift.size(), c.end);
+            for (int i = a; i < b; ++i)
+            {
+                const auto& f = frames[(size_t) i];
+                float deviation = 0;
+                if (f.f0 > 0 && f.conf >= voicedConfidence)
+                    deviation = juce::jlimit (-2.0f, 2.0f, hzToMidi (f.f0) - c.pitch);
+
+                shift[(size_t) i] = juce::jlimit (-24.0f, 24.0f, c.centreShift - flatten * deviation);
+            }
+        }
+    }
+
+    ++editVersion;
+    ++version;
+    idle = false;
+}
+
+bool Engine::grainForNote (int start, int end, std::vector<float>& grain, float& periodSamples, float& midi)
+{
+    const juce::ScopedLock wl (workLock);
+    start = juce::jmax (0, start);
+    end = juce::jmin (end, (int) frames.size());
+    if (end <= start || audio.empty())
+        return false;
+
+    // the steadiest, loudest frame in the middle of the note
+    const int third = (end - start) / 3;
+    int best = -1;
+    float bestScore = 0;
+    for (int pass = 0; pass < 2 && best < 0; ++pass)
+    {
+        for (int i = start + (pass == 0 ? third : 0); i < end - (pass == 0 ? third : 0); ++i)
+        {
+            const auto& f = frames[(size_t) i];
+            if (f.f0 > 0 && f.conf >= 0.6f && f.conf * f.rms > bestScore)
+            {
+                bestScore = f.conf * f.rms;
+                best = i;
+            }
+        }
+    }
+
+    if (best < 0)
+        return false;
+
+    const double sr = sampleRate.load();
+    const float f0 = frames[(size_t) best].f0;
+    const int period = (int) std::lround (sr / f0);
+    const auto size = (juce::int64) audio.size();
+    auto centre = (juce::int64) best * analyzer->hop;
+
+    if (period < 4 || 2 * period > Audition::maxGrain || centre - 2 * period < 0 || centre + 2 * period >= size)
+        return false;
+
+    // sit the grain on a pulse so its energy is in the middle of the window
+    auto peak = centre;
+    for (auto i = centre - period / 2; i <= centre + period / 2; ++i)
+        if (std::abs (audio[(size_t) i]) > std::abs (audio[(size_t) peak]))
+            peak = i;
+    centre = peak;
+
+    grain.resize ((size_t) (2 * period));
+    for (int j = 0; j < 2 * period; ++j)
+    {
+        const float w = 0.5f - 0.5f * std::cos (juce::MathConstants<float>::twoPi * (float) j / (float) (2 * period));
+        grain[(size_t) j] = w * audio[(size_t) (centre - period + j)];
+    }
+
+    periodSamples = (float) (sr / f0);
+    midi = hzToMidi (f0);
+    return true;
+}
+
+void Engine::addCut (int frame)
+{
+    {
+        const juce::ScopedLock sl (dataLock);
+        const auto it = std::lower_bound (cuts.begin(), cuts.end(), frame);
+        if (it != cuts.end() && *it == frame)
+            return;
+        cuts.insert (it, frame);
+    }
+
+    ++cutsVersion;
+    idle = false;
+}
+
+void Engine::removeCut (int frame)
+{
+    {
+        const juce::ScopedLock sl (dataLock);
+        const auto it = std::lower_bound (cuts.begin(), cuts.end(), frame);
+        if (it == cuts.end() || *it != frame)
+            return;
+        cuts.erase (it);
+    }
+
+    ++cutsVersion;
+    idle = false;
+}
+
 void Engine::pushUndo()
 {
     const juce::ScopedLock sl (dataLock);
-    undoStack.push_back (shift);
+    undoStack.push_back ({ shift, cuts });
     if (undoStack.size() > 64)
         undoStack.erase (undoStack.begin());
     redoStack.clear();
@@ -426,12 +556,14 @@ void Engine::undo()
         const juce::ScopedLock sl (dataLock);
         if (undoStack.empty())
             return;
-        redoStack.push_back (std::move (shift));
-        shift = std::move (undoStack.back());
+        redoStack.push_back ({ std::move (shift), std::move (cuts) });
+        shift = std::move (undoStack.back().shift);
+        cuts = std::move (undoStack.back().cuts);
         undoStack.pop_back();
     }
 
     ++editVersion;
+    ++cutsVersion;
     ++version;
     idle = false;
 }
@@ -442,12 +574,14 @@ void Engine::redo()
         const juce::ScopedLock sl (dataLock);
         if (redoStack.empty())
             return;
-        undoStack.push_back (std::move (shift));
-        shift = std::move (redoStack.back());
+        undoStack.push_back ({ std::move (shift), std::move (cuts) });
+        shift = std::move (redoStack.back().shift);
+        cuts = std::move (redoStack.back().cuts);
         redoStack.pop_back();
     }
 
     ++editVersion;
+    ++cutsVersion;
     ++version;
     idle = false;
 }
@@ -682,7 +816,7 @@ void Engine::saveState (juce::OutputStream& out)
         --n;
 
     out.writeInt (stateMagic);
-    out.writeInt (2);
+    out.writeInt (3);
     out.writeDouble (sampleRate.load());
     out.writeFloat (sensitivity.load());
     out.writeInt (n);
@@ -708,6 +842,10 @@ void Engine::saveState (juce::OutputStream& out)
     out.write (packed.getData(), packed.getDataSize());
     out.writeInt ((int) flac.getSize());
     out.write (flac.getData(), flac.getSize());
+
+    out.writeInt ((int) cuts.size());
+    for (int c : cuts)
+        out.writeInt (c);
 }
 
 void Engine::loadState (juce::InputStream& in)
@@ -716,7 +854,7 @@ void Engine::loadState (juce::InputStream& in)
         return;
 
     const int format = in.readInt();
-    if (format != 1 && format != 2)
+    if (format < 1 || format > 3)
         return;
 
     const double sr = in.readDouble();
@@ -772,6 +910,15 @@ void Engine::loadState (juce::InputStream& in)
         }
     }
 
+    std::vector<int> loadedCuts;
+    if (format >= 3)
+    {
+        const int numCuts = in.readInt();
+        for (int i = 0; i < numCuts && i < 100000 && ! in.isExhausted(); ++i)
+            loadedCuts.push_back (in.readInt());
+        std::sort (loadedCuts.begin(), loadedCuts.end());
+    }
+
     const juce::ScopedLock wl (workLock);
     resetData();
 
@@ -790,6 +937,7 @@ void Engine::loadState (juce::InputStream& in)
         const juce::ScopedLock sl (dataLock);
         frames = std::move (loaded);
         shift = std::move (loadedShift);
+        cuts = std::move (loadedCuts);
     }
 
     resegment();

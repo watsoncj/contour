@@ -111,17 +111,27 @@ std::vector<float> psolaShift (const float* x, int n, double sr, const PitchQuer
         const double ratio = shiftHere ? std::pow (2.0, (double) semis / 12.0) : 1.0;
         const float gain = (float) (1.0 / std::sqrt (ratio));
 
-        const int centre = (int) std::lround (t), mark = marks[(size_t) k];
+        const int mark = marks[(size_t) k];
         const int l = left (k), r = right (k);
 
-        for (int j = std::max (-l, std::max (-mark, -centre)); j < r; ++j)
+        // Grains go down at fractional positions (rounding them to whole samples
+        // would jitter the pitch), reading the source between samples to match.
+        for (int o = std::max (0, (int) std::ceil (t - l)); o < n; ++o)
         {
-            if (mark + j >= n || centre + j >= n)
+            const double u = (double) o - t; // position within the grain
+            if (u >= (double) r)
                 break;
 
-            const double w = j < 0 ? 0.5 - 0.5 * std::cos (pi * (double) (j + l) / l)
-                                   : 0.5 + 0.5 * std::cos (pi * (double) j / r);
-            out[(size_t) (centre + j)] += (float) w * gain * x[mark + j];
+            const double sp = (double) mark + u;
+            const int i0 = (int) std::floor (sp);
+            if (i0 < 0 || i0 + 1 >= n)
+                continue;
+
+            const double frac = sp - i0;
+            const double sample = (1.0 - frac) * x[i0] + frac * x[i0 + 1];
+            const double w = u < 0 ? 0.5 - 0.5 * std::cos (pi * (u + l) / l)
+                                   : 0.5 + 0.5 * std::cos (pi * u / r);
+            out[(size_t) o] += (float) (w * sample) * gain;
         }
 
         t += (double) r / ratio;

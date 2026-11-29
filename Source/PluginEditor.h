@@ -19,15 +19,20 @@ public:
 private:
     void timerCallback() override;
     void loadFile (const juce::File&);
+    void setUpSlider (juce::Slider&, juce::Label&, const juce::String& name, double min, double max,
+                      double step, double defaultValue, const juce::String& suffix);
 
     ContourProcessor& proc;
     juce::LookAndFeel_V4 look;
+    juce::TooltipWindow tooltips { this, 600 };
     TimelineView timeline;
 
     juce::TextButton captureButton { "Capture" }, followButton { "Follow" },
                      loadButton { "Load audio..." }, fitButton { "Fit" }, clearButton { "Clear" },
-                     correctButton { "Correct" }, resetButton { "Reset" }, undoButton { "Undo" }, redoButton { "Redo" };
-    juce::Slider sensitivity;
-    juce::Label sensitivityLabel, status;
+                     undoButton { "Undo" }, redoButton { "Redo" },
+                     correctButton { "Correct" }, resetButton { "Reset" }, knifeButton { "Knife" };
+    juce::Slider sensitivity, amount, flatten, tuning;
+    juce::Label sensitivityLabel, amountLabel, flattenLabel, tuningLabel, scaleLabel, status;
+    juce::ComboBox keyBox, scaleBox;
     std::unique_ptr<juce::FileChooser> chooser;
 };

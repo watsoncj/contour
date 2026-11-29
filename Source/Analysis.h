@@ -41,11 +41,12 @@ public:
 
     double sampleRate;
     int hop = 256;
-    int window = 2048;
+    int window = 4096;   // samples the caller supplies per frame, centred on it
+    int core = 1024;     // the middle part that level, spectrum and pitch are measured on
 
-    int numBins() const { return window / 4 + 1; }
+    int numBins() const { return core / 2 + 1; }
 
-    /** Magnitude spectrum of the centre half of a `window`-sample block. */
+    /** Magnitude spectrum of the middle `core` samples of a `window`-sample block. */
     void magnitudes (const float* x, std::vector<float>& mag);
 
     /** Analyses a `window`-sample block centred on the frame. `prevMag` is the
@@ -55,6 +56,7 @@ public:
 private:
     std::unique_ptr<juce::dsp::FFT> yinFft, fluxFft;
     std::vector<float> a, b, df, fluxBuf, hann;
+    std::vector<double> energy;
     float roundTrip = 1.0f;
     int tauMin = 2, tauMax = 2;
 };
@@ -62,7 +64,9 @@ private:
 /** Transient positions (frame indices). `sensitivity` is 0..1. */
 std::vector<int> pickOnsets (const std::vector<Frame>&, double framesPerSecond, float sensitivity);
 
-/** Groups voiced frames into notes, splitting at silences, transients and pitch jumps. */
-std::vector<Note> segmentNotes (const std::vector<Frame>&, const std::vector<int>& onsets, double framesPerSecond);
+/** Groups voiced frames into notes, splitting at silences, transients and pitch jumps,
+    and always at the frames in `cuts` (the user's knife). */
+std::vector<Note> segmentNotes (const std::vector<Frame>&, const std::vector<int>& onsets, double framesPerSecond,
+                                const std::vector<int>& cuts = {});
 
 } // namespace contour

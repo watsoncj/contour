@@ -1,4 +1,5 @@
 #include "Engine.h"
+#include "Scales.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -45,18 +46,7 @@ int runFile (const juce::File& f)
     e.copyView (0, 1 << 30, v);
     print (v, e.getSampleRate() / e.getHop());
 
-    // Snap every note to a semitone, then measure how far the shifted audio
-    // really is from the semitone grid.
-    auto offGrid = [] (const Engine::View& view)
-    {
-        std::vector<float> errors;
-        for (auto& n : view.notes)
-            if (n.end - n.start >= 20)
-                errors.push_back (std::abs (n.pitch - std::round (n.pitch)) * 100.0f);
-        std::sort (errors.begin(), errors.end());
-        return errors.empty() ? 0.0f : errors[errors.size() / 2];
-    };
-
+    // Snap every note to a semitone, play that back, and analyse the result.
     std::vector<Engine::NoteShift> edits;
     for (auto& n : v.notes)
         edits.push_back ({ n.start, n.end, std::round (n.pitch) - n.pitch });
@@ -81,8 +71,33 @@ int runFile (const juce::File& f)
     Engine::View sv;
     second.copyView (0, 1 << 30, sv);
 
-    std::printf ("median distance from a semitone (notes over 100 ms): %.1f ct before, %.1f ct after correction (%d -> %d notes)\n",
-                 (double) offGrid (v), (double) offGrid (sv), (int) v.notes.size(), (int) sv.notes.size());
+    // Compare each steady note with the same note after correction (gliding
+    // speech gets split differently once it has been edited, so skip those).
+    std::vector<float> before, after;
+    for (auto& n : v.notes)
+    {
+        if (n.end - n.start < 20)
+            continue;
+
+        for (auto& m : sv.notes)
+        {
+            if (std::abs (m.start - n.start) <= 3 && std::abs (m.end - n.end) <= 3)
+            {
+                before.push_back (std::abs (n.pitch - std::round (n.pitch)) * 100.0f);
+                after.push_back (std::abs (m.pitch - std::round (n.pitch)) * 100.0f);
+            }
+        }
+    }
+
+    auto median = [] (std::vector<float> values)
+    {
+        std::sort (values.begin(), values.end());
+        return values.empty() ? 0.0f : values[values.size() / 2];
+    };
+
+    std::printf ("%d steady notes: median %.1f ct from the semitone before correction, %.1f ct after; worst after %.1f ct\n",
+                 (int) before.size(), (double) median (before), (double) median (after),
+                 after.empty() ? 0.0 : (double) *std::max_element (after.begin(), after.end()));
     return 0;
 }
 
@@ -275,6 +290,111 @@ int runSynthetic()
         waitUntilIdle (e);
     }
 
+    // ---- correction settings, the knife, and holding a note
+    {
+        Engine k;
+        k.prepare (sr);
+        for (size_t pos = 0; pos < audio.size(); pos += 4096)
+        {
+            k.pushBlock ((juce::int64) pos, audio.data() + pos, (int) std::min<size_t> (4096, audio.size() - pos));
+            juce::Thread::sleep (1);
+        }
+        waitUntilIdle (k);
+        Engine::View kv;
+        k.copyView (0, 1 << 30, kv);
+
+        auto spread = [&] (const Engine::View& view)
+        {
+            float lo = 1000.0f, hi = -1000.0f;
+            for (int i = (int) (1.62 * fps); i < (int) (2.0 * fps); ++i)
+            {
+                const auto& f = view.frames[(size_t) i];
+                if (f.f0 > 0 && f.conf > 0.75f)
+                {
+                    lo = std::min (lo, hzToMidi (f.f0));
+                    hi = std::max (hi, hzToMidi (f.f0));
+                }
+            }
+            return hi - lo;
+        };
+
+        const auto* vib = noteAt (kv, 1.50);
+        check (vib != nullptr, "vibrato note missing");
+
+        if (vib != nullptr)
+        {
+            const Note note = *vib;
+
+            // flatten: the vibrato (0.6 semitones peak to peak) should be ironed out
+            k.applyCorrection ({ { note.start, note.end, note.pitch, 0.0f } }, 1.0f);
+            waitUntilIdle (k);
+            const auto flat = analyse (playBack (k));
+            std::printf ("vibrato spread: %.2f st before, %.2f st flattened\n", (double) spread (kv), (double) spread (flat));
+            check (spread (kv) > 0.45f && spread (flat) < 0.15f, "flatten did not remove the vibrato");
+
+            // knife: cut the note in two and move only the second half
+            const int mid = (note.start + note.end) / 2;
+            k.setShifts ({ { note.start, note.end, 0.0f } });
+            k.addCut (mid);
+            waitUntilIdle (k);
+            Engine::View cv;
+            k.copyView (0, 0, cv);
+            check (cv.notes.size() == tones.size() + 1, "knife did not split the note");
+
+            k.setShifts ({ { mid, note.end, 3.0f } }, true);
+            waitUntilIdle (k);
+            const auto split = analyse (playBack (k));
+            const auto* firstHalf = noteAt (split, 1.50);
+            const auto* secondHalf = noteAt (split, mid / fps);
+            check (firstHalf != nullptr && std::abs (firstHalf->pitch - 64.0f) < 0.15f, "first half of the cut note moved");
+            check (secondHalf != nullptr && std::abs (secondHalf->pitch - 67.0f) < 0.15f, "second half of the cut note not at +3");
+
+            k.removeCut (mid);
+            waitUntilIdle (k);
+            k.copyView (0, 0, cv);
+            check (cv.notes.size() == tones.size(), "removing the cut did not rejoin the note");
+        }
+
+        // holding a note: the A2... A3 at 0.5 s, held three semitones up
+        if (const auto* held = noteAt (kv, 0.50))
+        {
+            std::vector<float> grain;
+            float period = 0, midi = 0;
+            check (k.grainForNote (held->start, held->end, grain, period, midi), "no grain for audition");
+
+            auto audition = std::make_unique<Audition>();
+            audition->setGrain (grain, period);
+            audition->setTargetPeriod ((float) (sr / (440.0 * std::pow (2.0, (60.0 - 69.0) / 12.0))));
+            audition->start();
+
+            std::vector<float> heldOut ((size_t) (sr * 1.0), 0.0f);
+            for (size_t pos = 0; pos < heldOut.size(); pos += 512)
+            {
+                if (pos > (size_t) (sr * 0.7))
+                    audition->stop();
+                float* channel = heldOut.data() + pos;
+                audition->process (&channel, 1, 512 <= heldOut.size() - pos ? 512 : (int) (heldOut.size() - pos));
+            }
+
+            const auto hv = analyse (heldOut);
+            check (hv.notes.size() == 1, "held note should be one note");
+            if (hv.notes.size() != 1)
+                print (hv, fps);
+            if (! hv.notes.empty())
+            {
+                std::printf ("held note: midi %.2f, %d ms, level %.3f (source %.3f)\n", (double) hv.notes[0].pitch,
+                             (int) ((hv.notes[0].end - hv.notes[0].start) / fps * 1000), (double) hv.notes[0].level, (double) held->level);
+                check (std::abs (hv.notes[0].pitch - 60.0f) < 0.1f, "held note at the wrong pitch");
+                check (std::abs (20.0f * std::log10 (hv.notes[0].level / held->level)) < 3.0f, "held note at the wrong level");
+            }
+
+            float tail = 0;
+            for (auto i = (size_t) (sr * 0.9); i < heldOut.size(); ++i)
+                tail = std::max (tail, std::abs (heldOut[i]));
+            check (tail < 1.0e-3f, "held note did not stop");
+        }
+    }
+
     // State round trip keeps the picture.
     juce::MemoryOutputStream out;
     e.saveState (out);
@@ -293,5 +413,13 @@ int runSynthetic()
 
 int main (int argc, char** argv)
 {
+    // scale snapping: 61.4 is C#, which in C major rounds to D; in A minor pentatonic 66 goes to G or E
+    if (! juce::exactlyEqual (snapToScale (61.4f, 0, 1), 62.0f) || ! juce::exactlyEqual (snapToScale (60.6f, 0, 1), 60.0f)
+        || ! juce::exactlyEqual (snapToScale (65.8f, 9, 4), 67.0f) || ! juce::exactlyEqual (snapToScale (61.4f, 0, 0), 61.0f))
+    {
+        std::printf ("FAIL: scale snapping\n");
+        return 1;
+    }
+
     return argc > 1 ? runFile (juce::File::getCurrentWorkingDirectory().getChildFile (argv[1])) : runSynthetic();
 }

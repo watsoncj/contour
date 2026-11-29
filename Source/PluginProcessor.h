@@ -34,7 +34,18 @@ public:
 
     contour::Engine engine;
 
+    contour::Audition audition;
+
     std::atomic<bool> capture { true };
+
+    // What "Correct" does.
+    std::atomic<float> correctAmount { 1.0f };   // 0..1: how far towards the target pitch
+    std::atomic<float> correctFlatten { 0.0f };  // 0..1: how much drift and vibrato to iron out
+    std::atomic<int> scaleKey { 0 };             // 0 = C
+    std::atomic<int> scaleType { 0 };            // index into contour::scales
+    std::atomic<float> tuningA4 { 440.0f };
+
+    static constexpr float defaultAmount = 1.0f, defaultFlatten = 0.0f, defaultA4 = 440.0f, defaultSensitivity = 0.6f;
 
     // Transport, published by the audio thread for the editor.
     std::atomic<double> playheadSample { 0.0 };
